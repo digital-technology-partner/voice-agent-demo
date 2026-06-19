@@ -1,0 +1,12 @@
+# Dependencies
+node_modules/
+
+# Build outputs
+client/dist/
+client/*.tsbuildinfo
+
+# Local runtime/test artefacts
+tmp/
+tmp-*.json
+*.log
+.DS_Store

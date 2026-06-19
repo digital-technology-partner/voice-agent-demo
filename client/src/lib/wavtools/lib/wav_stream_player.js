@@ -17,6 +17,8 @@ export class WavStreamPlayer {
     this.context = null;
     this.stream = null;
     this.analyser = null;
+    this.audioContextResumeInterval = null;
+    this.audioContextResumeInFlight = false;
     this.trackSampleOffsets = {};
     this.interruptedTrackIds = {};
   }
@@ -25,15 +27,86 @@ export class WavStreamPlayer {
    * Connects the audio context and enables output to speakers
    * @returns {Promise<true>}
    */
+  async resumeAudioContext(reason) {
+    if (!this.context) {
+      throw new Error('Cannot resume AudioContext before connect() creates it');
+    }
+    if (this.audioContextResumeInFlight) {
+      console.info('[DoraAudio] AudioContext resume skipped; previous resume still in flight', {
+        reason,
+        state: this.context.state,
+      });
+      return;
+    }
+
+    this.audioContextResumeInFlight = true;
+    try {
+      console.info('[DoraAudio] AudioContext resume attempt', {
+        reason,
+        beforeState: this.context.state,
+      });
+      const outcome = await Promise.race([
+        this.context.resume().then(() => 'resolved'),
+        new Promise((resolve) => setTimeout(() => resolve('timeout'), 400)),
+      ]);
+      console.info('[DoraAudio] AudioContext resume result', {
+        reason,
+        outcome,
+        afterState: this.context.state,
+      });
+    } catch (e) {
+      console.error('[DoraAudio] AudioContext resume failed', { reason, error: e });
+    } finally {
+      this.audioContextResumeInFlight = false;
+    }
+  }
+
+  startAudioContextResumeRetryLoop() {
+    if (this.audioContextResumeInterval) {
+      clearInterval(this.audioContextResumeInterval);
+      this.audioContextResumeInterval = null;
+    }
+
+    this.audioContextResumeInterval = setInterval(async () => {
+      if (!this.context) {
+        clearInterval(this.audioContextResumeInterval);
+        this.audioContextResumeInterval = null;
+        return;
+      }
+
+      if (this.context.state === 'suspended') {
+        await this.resumeAudioContext('retry-loop');
+        console.info('[DoraAudio] Retry resume, state:', this.context.state);
+      } else {
+        console.info('[DoraAudio] AudioContext running; clearing retry loop', {
+          state: this.context.state,
+        });
+        clearInterval(this.audioContextResumeInterval);
+        this.audioContextResumeInterval = null;
+      }
+    }, 500);
+  }
+
   async connect() {
     this.context = new AudioContext({ sampleRate: this.sampleRate });
-    if (this.context.state === 'suspended') {
-      await this.context.resume();
-    }
+    console.info('[DoraAudio] WavStreamPlayer.connect initial', {
+      requestedSampleRate: this.sampleRate,
+      actualSampleRate: this.context.sampleRate,
+      state: this.context.state,
+    });
+    this.context.addEventListener('statechange', () => {
+      console.info('[DoraAudio] AudioContext statechange', {
+        state: this.context?.state,
+      });
+    });
+    this.startAudioContextResumeRetryLoop();
+    await this.resumeAudioContext('initial-connect');
+    console.info('[DoraAudio] State after resume:', this.context.state);
     try {
       await this.context.audioWorklet.addModule(this.scriptSrc);
+      console.info('[DoraAudio] audioWorklet module loaded', { scriptSrc: this.scriptSrc });
     } catch (e) {
-      console.error(e);
+      console.error('[DoraAudio] audioWorklet module failed', e);
       throw new Error(`Could not add audioWorklet module: ${this.scriptSrc}`);
     }
     const analyser = this.context.createAnalyser();
@@ -76,6 +149,10 @@ export class WavStreamPlayer {
   _start() {
     const streamNode = new AudioWorkletNode(this.context, 'stream_processor');
     streamNode.connect(this.context.destination);
+    console.info('[DoraAudio] stream_processor connected to AudioContext.destination', {
+      contextState: this.context?.state,
+      sampleRate: this.context?.sampleRate,
+    });
     streamNode.port.onmessage = (e) => {
       const { event } = e.data;
       if (event === 'stop') {
@@ -117,6 +194,13 @@ export class WavStreamPlayer {
     } else {
       throw new Error(`argument must be Int16Array or ArrayBuffer`);
     }
+    console.info('[DoraAudio] add16BitPCM writing audio chunk', {
+      trackId,
+      samples: buffer.length,
+      bytes: buffer.byteLength,
+      contextState: this.context?.state,
+      hasStream: Boolean(this.stream),
+    });
     this.stream.port.postMessage({ event: 'write', buffer, trackId });
     return buffer;
   }

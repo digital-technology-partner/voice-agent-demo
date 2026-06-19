@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Recall Output Media 440Hz Tone Test</title>
+    <style>
+      :root { color-scheme: dark; font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; }
+      body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #07111f; color: #f7fbff; }
+      main { max-width: 720px; padding: 48px; border: 1px solid #29415f; border-radius: 24px; background: #0d1b2f; box-shadow: 0 20px 60px rgba(0,0,0,.35); }
+      h1 { margin-top: 0; font-size: 40px; }
+      .status { font-size: 24px; font-weight: 700; color: #9ee493; }
+      code { color: #ffd166; }
+      .log { white-space: pre-wrap; margin-top: 24px; padding: 16px; background: #020814; border-radius: 12px; color: #c7d7ea; }
+    </style>
+  </head>
+  <body>
+    <main>
+      <p class="status" id="status">Starting tone…</p>
+      <h1>Recall Output Media audio test</h1>
+      <p>This page plays a <code>440Hz</code> Web Audio oscillator into <code>AudioContext.destination</code> for 60 seconds. No OpenAI. No relay.</p>
+      <p>If this is audible in Teams, Recall Output Media browser-audio capture works and the bug is in Dora's relay/playback chain.</p>
+      <div class="log" id="log"></div>
+    </main>
+    <script>
+      const logEl = document.getElementById('log');
+      const statusEl = document.getElementById('status');
+      function log(message) {
+        const line = `${new Date().toISOString()} ${message}`;
+        console.log(line);
+        logEl.textContent += `${line}\n`;
+      }
+
+      async function resumeAudioContext(ctx, label) {
+        let resumeInFlight = false;
+        async function attemptResume(reason) {
+          if (resumeInFlight) {
+            log(`${label} resume attempt (${reason}) skipped; previous resume still in flight state=${ctx.state}`);
+            return;
+          }
+          resumeInFlight = true;
+          try {
+            log(`${label} resume attempt (${reason}) before state=${ctx.state}`);
+            const outcome = await Promise.race([
+              ctx.resume().then(() => 'resolved'),
+              new Promise((resolve) => setTimeout(() => resolve('timeout'), 400))
+            ]);
+            log(`${label} resume attempt (${reason}) outcome=${outcome} after state=${ctx.state}`);
+          } catch (error) {
+            log(`${label} resume attempt (${reason}) failed: ${error && error.stack ? error.stack : error}`);
+          } finally {
+            resumeInFlight = false;
+          }
+        }
+
+        await attemptResume('initial');
+        log(`${label} State after resume: ${ctx.state}`);
+
+        return setInterval(async () => {
+          if (ctx.state === 'suspended') {
+            await attemptResume('retry');
+            log(`${label} Retry resume, state: ${ctx.state}`);
+          } else {
+            log(`${label} AudioContext running; clearing retry loop at state=${ctx.state}`);
+            clearInterval(window.__doraAudioResumeInterval);
+            window.__doraAudioResumeInterval = null;
+          }
+        }, 500);
+      }
+
+      async function playTone() {
+        const AudioCtx = window.AudioContext || window.webkitAudioContext;
+        if (!AudioCtx) {
+          statusEl.textContent = 'AudioContext unavailable';
+          log('AudioContext unavailable');
+          return;
+        }
+
+        const ctx = new AudioCtx({ sampleRate: 24000 });
+        log(`AudioContext created state=${ctx.state} requestedSampleRate=24000 actualSampleRate=${ctx.sampleRate}`);
+        ctx.addEventListener('statechange', () => {
+          log(`AudioContext statechange state=${ctx.state}`);
+        });
+        window.__doraAudioContext = ctx;
+        window.__doraAudioResumeInterval = await resumeAudioContext(ctx, 'ToneTest');
+
+        // Recall routes meeting audio into this page as microphone input and auto-grants
+        // permission. Requesting it mirrors the official voice-agent demo startup path and
+        // can also help browsers treat this as an active media page rather than a silent
+        // autoplay attempt. We do not send this audio anywhere.
+        try {
+          const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+          log(`getUserMedia audio tracks=${stream.getAudioTracks().length}`);
+          if (ctx.state === 'suspended') {
+            await ctx.resume();
+            log(`AudioContext resume after getUserMedia state=${ctx.state}`);
+          }
+        } catch (error) {
+          log(`getUserMedia skipped/failed: ${error && error.name ? error.name : error}`);
+        }
+
+        const gain = ctx.createGain();
+        gain.gain.value = 0.18;
+        gain.connect(ctx.destination);
+
+        const osc = ctx.createOscillator();
+        osc.type = 'sine';
+        osc.frequency.value = 440;
+        osc.connect(gain);
+
+        osc.start();
+        statusEl.textContent = 'Playing 440Hz tone now';
+        log('oscillator started; connected oscillator -> gain -> AudioContext.destination');
+
+        setTimeout(() => {
+          osc.stop();
+          statusEl.textContent = 'Tone finished';
+          log(`oscillator stopped; AudioContext final state=${ctx.state}`);
+        }, 60000);
+      }
+
+      window.addEventListener('load', () => {
+        playTone().catch((error) => {
+          statusEl.textContent = 'Tone failed';
+          console.error(error);
+          log(`tone failed: ${error && error.stack ? error.stack : error}`);
+        });
+      });
+    </script>
+  </body>
+</html>

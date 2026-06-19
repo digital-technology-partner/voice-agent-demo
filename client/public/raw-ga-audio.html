@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Dora raw GA audio proof</title>
+  <style>
+    body { font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 2rem; background: #101217; color: #f5f7fb; }
+    code, pre { background: #1d2230; border-radius: 8px; padding: 0.25rem 0.45rem; }
+    pre { white-space: pre-wrap; max-height: 60vh; overflow: auto; }
+    .ok { color: #70e000; }
+    .warn { color: #ffd166; }
+    .bad { color: #ff6b6b; }
+  </style>
+</head>
+<body>
+  <h1>Dora raw GA audio proof</h1>
+  <p>No React. No OpenAI beta client. No WavStreamPlayer. Raw WebSocket → base64 PCM16 → Float32 → AudioBufferSourceNode.</p>
+  <p>Status: <strong id="status">starting</strong></p>
+  <p>AudioContext: <strong id="ctx">unknown</strong></p>
+  <p>Deltas: <strong id="deltas">0</strong> · Sources started: <strong id="sources">0</strong> · Mic chunks sent: <strong id="micChunks">0</strong></p>
+  <pre id="log"></pre>
+
+  <script type="module">
+    const params = new URLSearchParams(location.search);
+    const runId = params.get('run') || `raw-ga-${Date.now()}`;
+    const relay = params.get('wss');
+    const beaconUrl = params.get('beacon') || '';
+    const statusEl = document.getElementById('status');
+    const ctxEl = document.getElementById('ctx');
+    const deltasEl = document.getElementById('deltas');
+    const sourcesEl = document.getElementById('sources');
+    const micChunksEl = document.getElementById('micChunks');
+    const logEl = document.getElementById('log');
+
+    let audioDeltas = 0;
+    let sourcesStarted = 0;
+    let micChunksSent = 0;
+    let micSamplesSent = 0;
+    let nextStartTime = 0;
+    const messageTypes = {};
+
+    function log(message, extra = undefined) {
+      const line = `${new Date().toISOString()} ${message}${extra === undefined ? '' : ' ' + JSON.stringify(extra)}`;
+      console.log('[RawGA]', message, extra || '');
+      logEl.textContent += line + '\n';
+      logEl.scrollTop = logEl.scrollHeight;
+    }
+
+    async function beacon(event, payload = {}) {
+      const body = { source: 'raw_ga_page', event, runId, ...payload };
+      console.log('[RawGABeacon]', body);
+      if (beaconUrl) {
+        try {
+          await fetch(beaconUrl, {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify(body),
+            keepalive: true,
+          });
+        } catch (error) {
+          console.warn('[RawGABeacon] failed', error);
+        }
+      }
+    }
+
+    if (!relay) {
+      statusEl.textContent = 'missing ?wss=';
+      statusEl.className = 'bad';
+      await beacon('config_error', { message: 'missing wss parameter' });
+      throw new Error('Missing ?wss= relay parameter');
+    }
+
+    const ctx = new AudioContext({ sampleRate: 24000 });
+    ctxEl.textContent = ctx.state;
+    nextStartTime = ctx.currentTime;
+    ctx.addEventListener('statechange', () => {
+      ctxEl.textContent = ctx.state;
+      beacon('ctx_state', { state: ctx.state });
+    });
+
+    async function resumeCtx(reason) {
+      try {
+        const before = ctx.state;
+        await ctx.resume();
+        ctxEl.textContent = ctx.state;
+        log('AudioContext resume', { reason, before, after: ctx.state, sampleRate: ctx.sampleRate });
+        await beacon('ctx_resume', { reason, before, after: ctx.state, sampleRate: ctx.sampleRate });
+      } catch (error) {
+        log('AudioContext resume failed', { reason, message: error.message });
+        await beacon('playback_error', { stage: 'resume', message: error.message });
+      }
+    }
+
+    await resumeCtx('initial');
+    const resumeInterval = setInterval(() => {
+      if (ctx.state === 'suspended') void resumeCtx('retry');
+      else clearInterval(resumeInterval);
+    }, 500);
+
+    function decodePcm16Base64(delta) {
+      const binary = atob(delta);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+      return new Int16Array(bytes.buffer);
+    }
+
+    function playPcm16(delta, type) {
+      const pcm16 = decodePcm16Base64(delta);
+      const float32 = new Float32Array(pcm16.length);
+      const gain = Number(params.get('gain') || '4');
+      let peak = 0;
+      for (let i = 0; i < pcm16.length; i += 1) {
+        const sample = Math.max(-1, Math.min(1, (pcm16[i] / 32768) * gain));
+        float32[i] = sample;
+        const abs = Math.abs(sample);
+        if (abs > peak) peak = abs;
+      }
+      const buffer = ctx.createBuffer(1, float32.length, 24000);
+      buffer.getChannelData(0).set(float32);
+      const source = ctx.createBufferSource();
+      source.buffer = buffer;
+      source.connect(ctx.destination);
+      const startAt = Math.max(ctx.currentTime + 0.02, nextStartTime);
+      source.start(startAt);
+      nextStartTime = startAt + buffer.duration;
+      audioDeltas += 1;
+      sourcesStarted += 1;
+      deltasEl.textContent = String(audioDeltas);
+      sourcesEl.textContent = String(sourcesStarted);
+      void beacon('source_started', {
+        count: sourcesStarted,
+        audioDeltas,
+        type,
+        samples: pcm16.length,
+        peak: Number(peak.toFixed(4)),
+        ctxState: ctx.state,
+        startAt: Number(startAt.toFixed(3)),
+      });
+    }
+
+    function send(ws, payload) {
+      ws.send(JSON.stringify(payload));
+      if (payload.type !== 'input_audio_buffer.append' || micChunksSent <= 5 || micChunksSent % 50 === 0) {
+        log('sent', { type: payload.type, micChunksSent, micSamplesSent });
+      }
+    }
+
+    function pcm16ToBase64(pcm16) {
+      const bytes = new Uint8Array(pcm16.buffer);
+      let binary = '';
+      const chunkSize = 0x8000;
+      for (let i = 0; i < bytes.length; i += chunkSize) {
+        binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+      }
+      return btoa(binary);
+    }
+
+    async function startMicCapture(ws) {
+      try {
+        const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        const source = ctx.createMediaStreamSource(stream);
+        const processor = ctx.createScriptProcessor(4096, 1, 1);
+        const silentSink = ctx.createGain();
+        silentSink.gain.value = 0;
+
+        processor.onaudioprocess = (event) => {
+          if (ws.readyState !== WebSocket.OPEN) return;
+          const input = event.inputBuffer.getChannelData(0);
+          const pcm16 = new Int16Array(input.length);
+          let peak = 0;
+          for (let i = 0; i < input.length; i += 1) {
+            const sample = Math.max(-1, Math.min(1, input[i]));
+            pcm16[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+            const abs = Math.abs(sample);
+            if (abs > peak) peak = abs;
+          }
+          send(ws, { type: 'input_audio_buffer.append', audio: pcm16ToBase64(pcm16) });
+          micChunksSent += 1;
+          micSamplesSent += pcm16.length;
+          micChunksEl.textContent = String(micChunksSent);
+          if (micChunksSent <= 5 || micChunksSent % 50 === 0) {
+            void beacon('mic_chunk_sent', {
+              micChunksSent,
+              micSamplesSent,
+              samples: pcm16.length,
+              peak: Number(peak.toFixed(4)),
+              ctxSampleRate: ctx.sampleRate,
+            });
+          }
+        };
+
+        source.connect(processor);
+        processor.connect(silentSink);
+        silentSink.connect(ctx.destination);
+        window.__doraMicCapture = { stream, source, processor, silentSink };
+        log('mic capture started', { tracks: stream.getAudioTracks().length, ctxSampleRate: ctx.sampleRate });
+        await beacon('mic_capture_started', {
+          tracks: stream.getAudioTracks().map((track) => ({ label: track.label, enabled: track.enabled, muted: track.muted, readyState: track.readyState })),
+          ctxSampleRate: ctx.sampleRate,
+        });
+      } catch (error) {
+        log('mic capture failed', { message: error.message, name: error.name });
+        await beacon('mic_capture_error', { message: error.message, name: error.name });
+      }
+    }
+
+    let promptCount = 0;
+    function requestSpeech(ws, reason) {
+      promptCount += 1;
+      send(ws, {
+        type: 'conversation.item.create',
+        item: {
+          type: 'message',
+          role: 'user',
+          content: [{ type: 'input_text', text: `Live audio check ${promptCount}. Say clearly: Dora live audio check number ${promptCount}. Steve, if you can hear this, please say yes.` }],
+        },
+      });
+      send(ws, { type: 'response.create', response: { output_modalities: ['audio'] } });
+      void beacon('speech_requested', { count: promptCount, reason });
+    }
+
+    const wsUrl = relay.includes('?') ? `${relay}&raw=1` : `${relay}?raw=1`;
+    log('connecting', { wsUrl, runId });
+    await beacon('raw_page_loaded', { wsUrl });
+    const ws = new WebSocket(wsUrl);
+
+    ws.addEventListener('open', () => {
+      statusEl.textContent = 'websocket open';
+      statusEl.className = 'ok';
+      void beacon('wss_connected');
+      send(ws, {
+        type: 'session.update',
+        session: {
+          type: 'realtime',
+          instructions: 'You are Dora, a concise live voice assessment agent. Start with a short greeting. Then listen to Steve and respond directly to what he says. Keep replies brief and conversational.',
+          audio: {
+            output: { voice: 'alloy', format: { type: 'audio/pcm', rate: 24000 } },
+            input: {
+              format: { type: 'audio/pcm', rate: 24000 },
+              turn_detection: { type: 'server_vad', create_response: true, interrupt_response: true },
+              transcription: { model: 'gpt-4o-mini-transcribe' },
+            },
+          },
+          output_modalities: ['audio'],
+        },
+      });
+      void startMicCapture(ws);
+      requestSpeech(ws, 'initial');
+    });
+
+    ws.addEventListener('message', (event) => {
+      let msg;
+      try {
+        msg = JSON.parse(event.data);
+      } catch (error) {
+        log('non-json message', { length: String(event.data).length });
+        void beacon('raw_message_parse_error', { message: error.message });
+        return;
+      }
+      const type = msg.type || 'unknown';
+      messageTypes[type] = (messageTypes[type] || 0) + 1;
+      if (messageTypes[type] <= 5 || type.includes('audio')) log('received', { type, count: messageTypes[type] });
+      if (type === 'error') {
+        log('server error', msg.error || msg);
+        void beacon('server_error', { error: msg.error || msg });
+      }
+      if ((type === 'response.audio.delta' || type === 'response.output_audio.delta') && msg.delta) {
+        try {
+          playPcm16(msg.delta, type);
+        } catch (error) {
+          log('playback error', { type, message: error.message });
+          void beacon('playback_error', { stage: 'playPcm16', type, message: error.message });
+        }
+      }
+    });
+
+    ws.addEventListener('close', (event) => {
+      statusEl.textContent = `websocket closed ${event.code}`;
+      statusEl.className = 'warn';
+      log('closed', { code: event.code, reason: event.reason });
+      void beacon('wss_closed', { code: event.code, reason: event.reason, audioDeltas, sourcesStarted, messageTypes });
+    });
+
+    ws.addEventListener('error', () => {
+      statusEl.textContent = 'websocket error';
+      statusEl.className = 'bad';
+      log('websocket error');
+      void beacon('wss_error', { audioDeltas, sourcesStarted, messageTypes });
+    });
+
+    setInterval(() => {
+      void beacon('raw_counts', { audioDeltas, sourcesStarted, micChunksSent, micSamplesSent, ctxState: ctx.state, messageTypes });
+    }, 5000);
+  </script>
+</body>
+</html>
