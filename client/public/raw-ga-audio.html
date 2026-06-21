@@ -39,6 +39,12 @@
     let micSamplesSent = 0;
     let nextStartTime = 0;
     const messageTypes = {};
+    window.__doraAcceptedMediaPlumbing = {
+      rawRelayMode: true,
+      micCapture: true,
+      audioDeltaPlayback: true,
+      phaseBOutputMediaUrlCompatible: true,
+    };
 
     function log(message, extra = undefined) {
       const line = `${new Date().toISOString()} ${message}${extra === undefined ? '' : ' ' + JSON.stringify(extra)}`;
@@ -268,9 +274,11 @@
         type: 'response.create',
         response: {
           output_modalities: ['audio'],
+          max_output_tokens: 120,
           instructions: [
-            'Speak exactly one concise Dora turn for this controlled internal proof.',
+            'Speak exactly one concise Dora turn.',
             'Do not add extra questions beyond the supplied turn text.',
+            'Stop after speaking the supplied turn text.',
             `Turn text: ${turn.text}`,
           ].join('\n'),
         },
@@ -290,15 +298,23 @@
       void beacon('wss_connected');
       send(ws, {
         type: 'session.update',
-        session: {
+         session: {
           type: 'realtime',
+          model: 'gpt-realtime-2',
           instructions: 'You are Dora in a controlled internal Teams proof. Speak only when the page sends response.create with explicit turn text. Keep each turn concise, ask one question at a time, wait for Steve, and stop after the final summary.',
           audio: {
-            output: { voice: 'alloy', format: { type: 'audio/pcm', rate: 24000 } },
+            output: { voice: 'marin', format: { type: 'audio/pcm', rate: 24000 } },
             input: {
               format: { type: 'audio/pcm', rate: 24000 },
-              turn_detection: { type: 'server_vad', create_response: false, interrupt_response: true },
-              transcription: { model: 'gpt-4o-mini-transcribe' },
+              turn_detection: {
+                type: 'server_vad',
+                create_response: false,
+                interrupt_response: true,
+                threshold: 0.5,
+                prefix_padding_ms: 300,
+                silence_duration_ms: 700,
+              },
+              transcription: { model: 'gpt-4o-mini-transcribe', language: 'en' },
             },
           },
           output_modalities: ['audio'],

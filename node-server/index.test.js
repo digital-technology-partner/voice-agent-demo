@@ -3,14 +3,15 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { buildRealtimeUrl, getRealtimeModel, normalizeClientEventForGa, normalizeServerEventForBeta, OPENAI_REALTIME_URL, relayJson, relayServerEventToClient } from './index.js';
 
-test('defaults to the verified mini GA realtime model', () => {
-  assert.equal(getRealtimeModel({}), 'gpt-realtime-mini');
+test('defaults to the Phase C pinned realtime model while remaining overrideable pending live verification', () => {
+  assert.equal(getRealtimeModel({}), 'gpt-realtime-2');
+  assert.equal(getRealtimeModel({ OPENAI_REALTIME_MODEL: 'runtime-verified-model' }), 'runtime-verified-model');
 });
 
 test('builds the GA /v1/realtime websocket URL with the selected model', () => {
   assert.equal(
-    buildRealtimeUrl('gpt-realtime-mini'),
-    `${OPENAI_REALTIME_URL}?model=gpt-realtime-mini`,
+    buildRealtimeUrl('gpt-realtime-2'),
+    `${OPENAI_REALTIME_URL}?model=gpt-realtime-2`,
   );
 });
 
@@ -45,6 +46,21 @@ test('normalizes beta-browser session.update events for GA session shape', () =>
   assert.equal(Object.hasOwn(normalized.session, 'voice'), false);
   assert.equal(Object.hasOwn(normalized.session, 'turn_detection'), false);
   assert.equal(Object.hasOwn(normalized.session, 'modalities'), false);
+});
+
+test('normalizes beta-browser PCM formats with GA sample-rate fields', () => {
+  const normalized = JSON.parse(normalizeClientEventForGa(JSON.stringify({
+    type: 'session.update',
+    session: {
+      input_audio_format: 'pcm16',
+      output_audio_format: 'pcm16',
+    },
+  })));
+
+  assert.deepEqual(normalized.session.audio.input.format, { type: 'audio/pcm', rate: 24000 });
+  assert.deepEqual(normalized.session.audio.output.format, { type: 'audio/pcm', rate: 24000 });
+  assert.equal(Object.hasOwn(normalized.session, 'input_audio_format'), false);
+  assert.equal(Object.hasOwn(normalized.session, 'output_audio_format'), false);
 });
 
 test('normalizes beta-browser default session fields that GA rejects', () => {

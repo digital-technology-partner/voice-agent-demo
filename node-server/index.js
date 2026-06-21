@@ -8,7 +8,7 @@ import path from "node:path";
 export const OPENAI_REALTIME_URL = "wss://api.openai.com/v1/realtime";
 
 export function getRealtimeModel(env = process.env) {
-  return env.OPENAI_REALTIME_MODEL || "gpt-realtime-mini";
+  return env.OPENAI_REALTIME_MODEL || "gpt-realtime-2";
 }
 
 export function buildRealtimeUrl(model) {
@@ -34,7 +34,8 @@ const BETA_TO_GA_AUDIO_FORMAT = {
 
 function normalizeAudioFormat(format) {
   if (!format) return format;
-  return BETA_TO_GA_AUDIO_FORMAT[format] || format;
+  const type = BETA_TO_GA_AUDIO_FORMAT[format] || format;
+  return type === "audio/pcm" ? { type, rate: 24000 } : { type };
 }
 
 function writeBeacon(entry) {
@@ -148,14 +149,14 @@ export function normalizeClientEventForGa(eventText) {
     if (event.session.input_audio_format) {
       event.session.audio = event.session.audio || {};
       event.session.audio.input = event.session.audio.input || {};
-      event.session.audio.input.format = { type: normalizeAudioFormat(event.session.input_audio_format) };
+      event.session.audio.input.format = normalizeAudioFormat(event.session.input_audio_format);
       delete event.session.input_audio_format;
     }
 
     if (event.session.output_audio_format) {
       event.session.audio = event.session.audio || {};
       event.session.audio.output = event.session.audio.output || {};
-      event.session.audio.output.format = { type: normalizeAudioFormat(event.session.output_audio_format) };
+      event.session.audio.output.format = normalizeAudioFormat(event.session.output_audio_format);
       delete event.session.output_audio_format;
     }
 
