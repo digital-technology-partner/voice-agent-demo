@@ -20,10 +20,50 @@ dotenv.config();
 const OPENAI_API_KEY = process.env.OPENAI_API_KEY;
 const REALTIME_MODEL = getRealtimeModel();
 const BEACON_LOG_FILE = process.env.DORA_BEACON_LOG_FILE || path.resolve(process.cwd(), "tmp/dora-browser-beacons.jsonl");
+const TRANSCRIPT_DIR = process.env.DORA_TRANSCRIPT_DIR || path.resolve(path.dirname(BEACON_LOG_FILE), "transcripts");
 
 function appendJsonl(filePath, entry) {
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.appendFileSync(filePath, `${JSON.stringify({ ts: new Date().toISOString(), ...entry })}\n`);
+}
+
+function safeRunId(value) {
+  return String(value || "unknown-run").trim().replace(/[^a-zA-Z0-9._-]+/g, "-") || "unknown-run";
+}
+
+export function transcriptPathForRun(runId, transcriptDir = TRANSCRIPT_DIR) {
+  return path.join(transcriptDir, `${safeRunId(runId)}-transcript.jsonl`);
+}
+
+function redactString(value) {
+  return value
+    .replace(/https:\/\/teams\.microsoft\.com\/\S+/gi, "[REDACTED_TEAMS_URL]")
+    .replace(/https:\/\/[^\s"']*(?:sig|signature|token|X-Amz-Signature|se=|sp=)[^\s"']*/gi, "[REDACTED_SIGNED_URL]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/=-]+/gi, "[REDACTED_BEARER_TOKEN]")
+    .replace(/\b(?:RECALL_API_KEY|OPENAI_API_KEY)\s*=\s*\S+/gi, "[REDACTED_API_KEY]")
+    .replace(/\bpassword\s*[:=]\s*\S+/gi, "password=[REDACTED_PASSWORD]");
+}
+
+function redactValue(value) {
+  if (typeof value === "string") return redactString(value);
+  if (Array.isArray(value)) return value.map(redactValue);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, redactValue(child)]));
+  }
+  return value;
+}
+
+export function persistTranscriptBeacon(payload, transcriptDir = TRANSCRIPT_DIR) {
+  if (!["transcript_turn", "transcript_snapshot"].includes(payload?.event)) return undefined;
+  const filePath = transcriptPathForRun(payload.runId, transcriptDir);
+  appendJsonl(filePath, redactValue({
+    source: payload.source || "raw_ga_page",
+    event: payload.event,
+    runId: payload.runId,
+    turn: payload.turn,
+    transcript: payload.transcript,
+  }));
+  return filePath;
 }
 
 const BETA_TO_GA_AUDIO_FORMAT = {
@@ -82,6 +122,8 @@ export async function handleBeaconRequest(req, res) {
   try {
     const payload = await parseJsonBody(req);
     writeBeacon({ source: "browser", ...payload });
+    const transcriptFile = persistTranscriptBeacon(payload);
+    if (transcriptFile) writeBeacon({ source: "relay", event: "transcript_persisted", runId: payload.runId, transcriptFile });
     res.writeHead(204, { "Access-Control-Allow-Origin": "*" });
     res.end();
   } catch (error) {

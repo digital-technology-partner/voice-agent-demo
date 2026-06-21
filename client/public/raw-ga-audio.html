@@ -22,6 +22,8 @@
   <pre id="log"></pre>
 
   <script type="module">
+    import { createDoraAssessmentFlow } from './dora-assessment-flow.js';
+
     const params = new URLSearchParams(location.search);
     const runId = params.get('run') || `raw-ga-${Date.now()}`;
     const relay = params.get('wss');
@@ -38,6 +40,9 @@
     let micChunksSent = 0;
     let micSamplesSent = 0;
     let nextStartTime = 0;
+    let goodbyeTimer = undefined;
+    let normalCompletionSignalled = false;
+    let assistantAudioCompletionPending = false;
     const messageTypes = {};
     window.__doraAcceptedMediaPlumbing = {
       rawRelayMode: true,
@@ -145,6 +150,12 @@
       });
     }
 
+    async function waitForPlaybackIdle() {
+      const waitMs = Math.max(0, Math.ceil((nextStartTime - ctx.currentTime) * 1000) + 150);
+      if (waitMs > 0) await new Promise((resolve) => setTimeout(resolve, waitMs));
+      await beacon('playback_idle', { waitMs, ctxCurrentTime: Number(ctx.currentTime.toFixed(3)), nextStartTime: Number(nextStartTime.toFixed(3)) });
+    }
+
     function send(ws, payload) {
       ws.send(JSON.stringify(payload));
       if (payload.type !== 'input_audio_buffer.append' || micChunksSent <= 5 || micChunksSent % 50 === 0) {
@@ -211,64 +222,88 @@
       }
     }
 
-    const turnQuestions = [
-      'Hi Steve, what would make this Teams voice interaction useful enough to keep exploring?',
-      'What should Dora ask next to prove that properly?',
-      'What is the main concern before wider internal use?',
-    ];
-    const transcripts = [];
+    function stopMicCapture() {
+      const capture = window.__doraMicCapture;
+      if (!capture) return;
+      try {
+        capture.processor?.disconnect?.();
+        capture.source?.disconnect?.();
+        capture.silentSink?.disconnect?.();
+        for (const track of capture.stream?.getAudioTracks?.() || []) track.stop();
+        void beacon('mic_capture_stopped', { reason: 'normal_completion' });
+      } catch (error) {
+        void beacon('mic_capture_stop_error', { message: error.message });
+      }
+      window.__doraMicCapture = undefined;
+    }
+
+    const flow = createDoraAssessmentFlow({ runId });
     let turnState = 'idle';
     let questionIndex = 0;
-    let completed = false;
-
-    function safeSentence(value) {
-      const trimmed = String(value || '').trim().replace(/\s+/g, ' ');
-      if (!trimmed) return 'I did not receive a completed transcript.';
-      return /[.!?]$/.test(trimmed) ? trimmed : `${trimmed}.`;
-    }
 
     function setTurnState(state, metadata = {}) {
       turnState = state;
+      questionIndex = flow.snapshot().questionIndex;
       void beacon('turn_state_changed', { state, questionIndex, ...metadata });
     }
 
-    function buildAssistantTurn() {
-      if (questionIndex === 0) {
-        questionIndex = 1;
-        return { kind: 'question', text: turnQuestions[0], groundedInTranscript: undefined };
-      }
-      if (questionIndex >= 3) {
-        completed = true;
-        return {
-          kind: 'final_summary',
-          text: `Thanks Steve. I heard that ${safeSentence(transcripts[0])} I also heard that ${safeSentence(transcripts[1])} The main concern is ${safeSentence(transcripts[2])} I will stop there.`,
-          groundedInTranscript: transcripts[2],
-        };
-      }
-      const previousTranscript = transcripts[questionIndex - 1];
-      questionIndex += 1;
-      return {
-        kind: 'question',
-        text: `You said ${safeSentence(previousTranscript)} ${turnQuestions[questionIndex - 1]}`,
-        groundedInTranscript: previousTranscript,
-      };
+    function latestTranscriptTurn() {
+      const turns = flow.serialiseTranscript().turns;
+      return turns[turns.length - 1];
     }
 
-    function requestControlledSpeech(ws, reason) {
-      if (completed) {
-        void beacon('response_suppressed_waiting_for_user', { state: 'completed', questionIndex, reason });
+    function emitTranscriptEvidence(eventName = 'transcript_snapshot') {
+      if (eventName === 'transcript_snapshot') void beacon('transcript_snapshot', { transcript: flow.serialiseTranscript() });
+      else void beacon(eventName, { transcript: flow.serialiseTranscript() });
+      const turn = latestTranscriptTurn();
+      if (turn) void beacon('transcript_turn', { turn });
+    }
+
+    function signalNormalCompletionWhenReady(ws, result) {
+      if (normalCompletionSignalled) return;
+      normalCompletionSignalled = true;
+      if (goodbyeTimer) clearInterval(goodbyeTimer);
+      void beacon('normal_completion_pending_leave', {
+        reason: result.reason,
+        leaveAfterMs: result.leaveAfterMs,
+        goodbyeTimeoutMs: result.goodbyeTimeoutMs,
+        goodbyeGraceMs: result.goodbyeGraceMs,
+      });
+      setTimeout(() => {
+        stopMicCapture();
+        void beacon('normal_completion_ready_to_leave', {
+          reason: result.reason,
+          goodbyeTimeoutMs: result.goodbyeTimeoutMs,
+          goodbyeGraceMs: result.goodbyeGraceMs,
+        });
+        if (ws.readyState === WebSocket.OPEN) ws.close(1000, 'dora_normal_completion');
+      }, result.leaveAfterMs);
+    }
+
+    function startGoodbyeTimeoutWatch(ws) {
+      if (goodbyeTimer) clearInterval(goodbyeTimer);
+      goodbyeTimer = setInterval(() => {
+        const result = flow.checkGoodbyeTimeout();
+        if (result.type === 'normal_completion_ready') signalNormalCompletionWhenReady(ws, result);
+      }, 500);
+    }
+
+    function requestControlledSpeech(ws, reason, action) {
+      if (!action || action.type !== 'assistant_turn') {
+        void beacon('response_suppressed_waiting_for_user', { state: turnState, questionIndex, reason, action });
         return false;
       }
       if (turnState === 'waiting_for_user' || turnState === 'user_speaking') {
         void beacon('response_suppressed_waiting_for_user', { state: turnState, questionIndex, reason });
         return false;
       }
-      const turn = buildAssistantTurn();
-      setTurnState('dora_speaking', { reason, assistantTurnKind: turn.kind });
-      void beacon(turn.kind === 'question' ? 'dora_question_asked' : 'dora_response_started', {
+      questionIndex = action.questionIndex || flow.snapshot().questionIndex;
+      assistantAudioCompletionPending = true;
+      setTurnState('dora_speaking', { reason, assistantTurnKind: action.phase });
+      emitTranscriptEvidence();
+      void beacon(action.phase?.includes('question') ? 'dora_question_asked' : 'dora_response_started', {
         questionIndex,
-        assistantTurnKind: turn.kind,
-        grounded: Boolean(turn.groundedInTranscript),
+        assistantTurnKind: action.phase,
       });
       send(ws, {
         type: 'response.create',
@@ -279,12 +314,28 @@
             'Speak exactly one concise Dora turn.',
             'Do not add extra questions beyond the supplied turn text.',
             'Stop after speaking the supplied turn text.',
-            `Turn text: ${turn.text}`,
+            `Turn text: ${action.text}`,
           ].join('\n'),
         },
       });
-      void beacon('speech_requested', { questionIndex, reason, assistantTurnKind: turn.kind });
+      void beacon('speech_requested', { questionIndex, reason, assistantTurnKind: action.phase });
       return true;
+    }
+
+    async function finishAssistantAudio(ws) {
+      if (!assistantAudioCompletionPending) return;
+      assistantAudioCompletionPending = false;
+      await waitForPlaybackIdle();
+      const event = flow.markAssistantAudioFinished();
+      questionIndex = flow.snapshot().questionIndex;
+      void beacon('dora_response_completed', { questionIndex, audioFinishedGate: true, flowEvent: event });
+      emitTranscriptEvidence();
+      if (event.phase === 'goodbye') {
+        setTurnState('waiting_for_goodbye', { goodbyeTimeoutMs: flow.snapshot().goodbyeTimeoutMs, goodbyeGraceMs: flow.snapshot().goodbyeGraceMs });
+        startGoodbyeTimeoutWatch(ws);
+      } else {
+        setTurnState('waiting_for_user');
+      }
     }
 
     const wsUrl = relay.includes('?') ? `${relay}&raw=1` : `${relay}?raw=1`;
@@ -321,7 +372,7 @@
         },
       });
       void startMicCapture(ws);
-      requestControlledSpeech(ws, 'initial');
+      requestControlledSpeech(ws, 'initial', flow.start());
     });
 
     ws.addEventListener('message', (event) => {
@@ -354,21 +405,29 @@
         const completedTranscript = String(msg.transcript || '').trim();
         if (!completedTranscript) {
           log('empty transcript suppressed', { questionIndex, state: 'waiting_for_user' });
-          setTurnState('waiting_for_user', { reason: 'empty_transcript' });
+          if (flow.snapshot().state !== 'assistant_speaking') setTurnState('waiting_for_user', { reason: 'empty_transcript' });
           void beacon('user_transcript_completed', { questionIndex, hasTranscript: false });
           void beacon('response_suppressed_waiting_for_user', { state: 'waiting_for_user', questionIndex, reason: 'empty_transcript' });
           return;
         }
-        transcripts[questionIndex - 1] = completedTranscript;
+        const action = flow.recordUserTranscript(completedTranscript);
+        questionIndex = flow.snapshot().questionIndex;
         void beacon('user_transcript_completed', { questionIndex, hasTranscript: true });
+        emitTranscriptEvidence();
+        if (action.type === 'normal_completion_ready') {
+          signalNormalCompletionWhenReady(ws, action);
+          return;
+        }
+        if (action.type === 'suppressed') {
+          void beacon('response_suppressed_waiting_for_user', { state: turnState, questionIndex, reason: action.reason });
+          return;
+        }
         setTurnState('processing_user_answer');
         setTurnState('responding_to_user_answer');
-        requestControlledSpeech(ws, 'transcript_completed');
+        requestControlledSpeech(ws, 'transcript_completed', action);
       }
       if (type === 'response.done' || type === 'response.audio.done' || type === 'response.output_audio.done') {
-        void beacon('dora_response_completed', { questionIndex });
-        if (completed) setTurnState('completed');
-        else setTurnState('waiting_for_user');
+        void finishAssistantAudio(ws);
       }
       if ((type === 'response.audio.delta' || type === 'response.output_audio.delta') && msg.delta) {
         try {

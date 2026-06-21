@@ -1,7 +1,10 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
 import { buildRealtimeUrl, getRealtimeModel, normalizeClientEventForGa, normalizeServerEventForBeta, OPENAI_REALTIME_URL, relayJson, relayServerEventToClient } from './index.js';
+import { persistTranscriptBeacon, transcriptPathForRun } from './index.js';
 
 test('defaults to the Phase C pinned realtime model while remaining overrideable pending live verification', () => {
   assert.equal(getRealtimeModel({}), 'gpt-realtime-2');
@@ -156,4 +159,40 @@ test('relayJson returns false and does not send when browser websocket is not op
 
   assert.equal(relayJson(closedWs, JSON.stringify({ type: 'response.audio.delta' }), 'Client'), false);
   assert.equal(sent, false);
+});
+
+test('persists transcript beacons into a per-run redacted transcript file', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dora-transcript-'));
+  try {
+    const filePath = persistTranscriptBeacon({
+      event: 'transcript_turn',
+      runId: 'phase-e-flow',
+      turn: {
+        role: 'user',
+        questionIndex: 1,
+        text: 'My Teams URL is https://teams.microsoft.com/meet/123?p=secret and Bearer abc.def',
+      },
+    }, dir);
+
+    assert.equal(filePath, transcriptPathForRun('phase-e-flow', dir));
+    const contents = readFileSync(filePath, 'utf8');
+    assert.match(contents, /"event":"transcript_turn"/);
+    assert.match(contents, /"questionIndex":1/);
+    assert.doesNotMatch(contents, /teams\.microsoft\.com\/meet\/123/);
+    assert.doesNotMatch(contents, /Bearer abc\.def/);
+    assert.match(contents, /\[REDACTED_TEAMS_URL\]/);
+    assert.match(contents, /\[REDACTED_BEARER_TOKEN\]/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('ignores non-transcript beacons for transcript persistence', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'dora-transcript-ignore-'));
+  try {
+    const filePath = persistTranscriptBeacon({ event: 'raw_counts', runId: 'phase-e-flow' }, dir);
+    assert.equal(filePath, undefined);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
