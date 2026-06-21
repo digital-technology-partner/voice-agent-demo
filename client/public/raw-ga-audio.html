@@ -185,12 +185,17 @@
           if (ws.readyState !== WebSocket.OPEN) return;
           const input = event.inputBuffer.getChannelData(0);
           const pcm16 = new Int16Array(input.length);
+          const inputGain = Number(params.get('inputGain') || '8');
           let peak = 0;
+          let gainedPeak = 0;
           for (let i = 0; i < input.length; i += 1) {
             const sample = Math.max(-1, Math.min(1, input[i]));
-            pcm16[i] = sample < 0 ? sample * 0x8000 : sample * 0x7fff;
+            const gainedSample = Math.max(-1, Math.min(1, sample * inputGain));
+            pcm16[i] = gainedSample < 0 ? gainedSample * 0x8000 : gainedSample * 0x7fff;
             const abs = Math.abs(sample);
+            const gainedAbs = Math.abs(gainedSample);
             if (abs > peak) peak = abs;
+            if (gainedAbs > gainedPeak) gainedPeak = gainedAbs;
           }
           send(ws, { type: 'input_audio_buffer.append', audio: pcm16ToBase64(pcm16) });
           micChunksSent += 1;
@@ -202,6 +207,8 @@
               micSamplesSent,
               samples: pcm16.length,
               peak: Number(peak.toFixed(4)),
+              gainedPeak: Number(gainedPeak.toFixed(4)),
+              inputGain,
               ctxSampleRate: ctx.sampleRate,
             });
           }
@@ -360,7 +367,7 @@
               turn_detection: {
                 type: 'server_vad',
                 create_response: false,
-                interrupt_response: true,
+                interrupt_response: false,
                 threshold: 0.5,
                 prefix_padding_ms: 300,
                 silence_duration_ms: 700,
@@ -393,7 +400,8 @@
       }
       if (type === 'input_audio_buffer.speech_started') {
         if (turnState === 'dora_speaking') {
-          void beacon('barge_in_detected', { state: 'user_speaking', questionIndex });
+          void beacon('speech_ignored_while_dora_speaking', { state: turnState, questionIndex });
+          return;
         }
         setTurnState('user_speaking');
         void beacon('user_speech_started', { questionIndex });
